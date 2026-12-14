@@ -141,7 +141,10 @@
         "fdfe:dcba:9876::1/126"
       ],
       "auto_route": true,
-      "strict_route": true
+      "strict_route": true,
+      "route_exclude_address": [
+        "100.64.0.0/10"
+      ]
     },
     {
       "tag": "port-2081-in",
@@ -487,6 +490,18 @@
       },
       {
         "ip_is_private": true,
+        "outbound": "Direct"
+      },
+      {
+        "protocol": "stun",
+        "outbound": "Direct"
+      },
+      {
+        "network": "udp",
+        "port": [
+          3478,
+          41641
+        ],
         "outbound": "Direct"
       },
       {
