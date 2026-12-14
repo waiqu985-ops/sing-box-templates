@@ -1,6 +1,6 @@
 {
   "log": {
-    "level": "info",
+    "level": "warn",
     "timestamp": true
   },
   "experimental": {
@@ -37,9 +37,7 @@
         "tag": "hosts_fix",
         "type": "hosts",
         "predefined": {
-          "cloudflare-dns.com": ["104.16.248.249", "104.16.249.249"],
-          "dns.alidns.com": ["223.5.5.5", "223.6.6.6"],
-          "doh.pub": ["1.12.12.21", "120.53.53.53"]
+          "cloudflare-dns.com": ["104.16.248.249", "104.16.249.249"]
         }
       },
       {
@@ -120,7 +118,19 @@
         "race": true
       },
       {
-        "rule_set": "geosite_cn",
+        "domain": [
+          "www.spotify.com",
+          "open.spotify.com"
+        ],
+        "server": "Cloudflare_DoH"
+      },
+      {
+        "rule_set": [
+          "geosite_cn",
+          "geosite_apple",
+          "geosite_microsoft@cn",
+          "geosite_spotify"
+        ],
         "server": "Ali_UDP"
       },
       {
@@ -142,6 +152,7 @@
       ],
       "auto_route": true,
       "strict_route": true,
+      "stack": "system",
       "route_exclude_address": [
         "100.64.0.0/10"
       ]
@@ -528,7 +539,22 @@
         "action": "reject"
       },
       {
-        "protocol": "quic",
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+          {
+            "protocol": "quic"
+          },
+          {
+            "rule_set": [
+              "geosite_cn",
+              "geosite_apple",
+              "geosite_microsoft@cn",
+              "geosite_spotify"
+            ],
+            "invert": true
+          }
+        ],
         "action": "reject"
       },
       {
@@ -583,7 +609,9 @@
         "outbound": "Spotify"
       },
       {
-        "domain_suffix": "hk",
+        "domain_suffix": [
+          ".hk"
+        ],
         "outbound": "HK_Sites"
       },
       {
