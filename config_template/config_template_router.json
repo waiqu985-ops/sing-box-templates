@@ -152,7 +152,6 @@
       ],
       "auto_route": true,
       "strict_route": true,
-      "stack": "system",
       "route_exclude_address": [
         "100.64.0.0/10"
       ]
