@@ -1,0 +1,9 @@
+.DS_Store
+.env
+__pycache__/
+*.bak
+*.tmp
+config.json
+config_router.json
+config_client.json
+rules/
