@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import copy
 import ipaddress
 import json
 import os
@@ -115,7 +116,7 @@ def parse_args():
         choices=("local", "relative", "inline"),
         help="覆盖 custom_direct 规则集形态（local=绝对路径, relative=相对路径, inline=内联单文件）",
     )
-    parser.add_argument("--deploy", action="store_true", help="生成 router 配置后通过 SSH 部署到 ROUTER_SSH_TARGET")
+    parser.add_argument("--deploy", action="store_true", help="生成 router 配置后通过 SSH 串行部署（双机自动先备后主）到 ROUTER_SSH_TARGETS / ROUTER_SSH_TARGET")
     parser.add_argument("--force", action="store_true", help="即使内容无变化也强制写入并重载/部署")
     parser.add_argument("--dry-run", action="store_true", help="仅拉取合并与校验，不写入也不重载/部署")
     parser.add_argument("--skip-check", action="store_true", help="跳过 sing-box check 语法校验")
@@ -225,16 +226,56 @@ def normalize_custom_direct_ruleset(template, custom_direct_data, cd_mode, conta
         print("[!] 提示: 当前模板未包含 custom_direct 规则集。")
 
 
-def resolve_router_api_listen():
+def parse_csv_env(var_name, fallback=""):
+    raw = os.getenv(var_name, "").strip() or fallback
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def get_router_ssh_targets():
+    targets = parse_csv_env("ROUTER_SSH_TARGETS")
+    if targets:
+        return targets
+    return parse_csv_env("ROUTER_SSH_TARGET")
+
+
+def apply_router_ha_rules(template):
+    """按环境变量为 router profile 动态注入 TUN route_exclude_address 与防套娃 source_ip_cidr 直连规则。"""
+    exclude_addrs = parse_csv_env("ROUTER_ROUTE_EXCLUDE_ADDRESS")
+    if exclude_addrs:
+        for ib in template.get("inbounds") or []:
+            if ib.get("type") == "tun" or ib.get("tag") == "tun-in":
+                ib["route_exclude_address"] = exclude_addrs
+                print(f"[+] router TUN route_exclude_address: {', '.join(exclude_addrs)}")
+
+    bypass_cidrs = parse_csv_env("ROUTER_BYPASS_SOURCE_CIDRS")
+    if bypass_cidrs:
+        route = template.setdefault("route", {})
+        rules = route.get("rules") or []
+        bypass_rule = {"source_ip_cidr": bypass_cidrs, "outbound": "Direct"}
+        rules = [r for r in rules if r != bypass_rule]
+        idx = 0
+        for i, r in enumerate(rules):
+            if r.get("ip_is_private") is True and r.get("outbound") == "Direct":
+                idx = i + 1
+                break
+        rules.insert(idx, bypass_rule)
+        route["rules"] = rules
+        print(f"[+] router 防套娃 source_ip_cidr 直连: {', '.join(bypass_cidrs)}")
+
+
+def resolve_router_api_listen(ssh_target=None):
     """解析路由器管理面板 API (:9999) 监听地址。"""
     explicit = os.getenv("ROUTER_API_LISTEN", "").strip()
     if explicit:
         return explicit
-    ssh_target = os.getenv("ROUTER_SSH_TARGET", "").strip()
-    if not ssh_target:
-        print("[!] 提示: 未设置 ROUTER_API_LISTEN 或 ROUTER_SSH_TARGET，router API 监听回退为 127.0.0.1")
+    target = (ssh_target or "").strip()
+    if not target:
+        targets = get_router_ssh_targets()
+        target = targets[0] if targets else ""
+    if not target:
+        print("[!] 提示: 未设置 ROUTER_API_LISTEN 或 ROUTER_SSH_TARGETS/ROUTER_SSH_TARGET，router API 监听回退为 127.0.0.1")
         return "127.0.0.1"
-    host = ssh_target.rsplit("@", 1)[-1].strip("[]")
+    host = target.rsplit("@", 1)[-1].strip("[]")
     try:
         ipaddress.ip_address(host)
         return host
@@ -245,12 +286,12 @@ def resolve_router_api_listen():
             raise RuntimeError(f"无法解析路由器地址 {host} 以设置 API 监听 IP: {e}") from e
 
 
-def normalize_api_service_listen(template, profile_name):
+def normalize_api_service_listen(template, profile_name, ssh_target=None, verbose=True):
     """按运行环境设置 9999 API 监听地址。"""
     if profile_name == "mixed":
         api_listen = os.getenv("MIXED_API_LISTEN", "").strip() or "0.0.0.0"
     elif profile_name == "router":
-        api_listen = resolve_router_api_listen()
+        api_listen = resolve_router_api_listen(ssh_target=ssh_target)
     elif profile_name == "client":
         api_listen = os.getenv("CLIENT_API_LISTEN", "").strip() or "127.0.0.1"
     else:
@@ -258,11 +299,14 @@ def normalize_api_service_listen(template, profile_name):
     for svc in template.get("services") or []:
         if svc.get("type") == "api" and svc.get("listen_port") == 9999:
             svc["listen"] = api_listen
-            print(f"[+] 管理面板 API (:9999) 监听地址: {api_listen}")
+            if verbose:
+                print(f"[+] 管理面板 API (:9999) 监听地址: {api_listen}")
 
 
 def build_config(template, sub_data, profile_name, inbound_mode, cd_mode, custom_direct_data, container_dir):
     apply_inbound_mode(template, inbound_mode)
+    if profile_name == "router":
+        apply_router_ha_rules(template)
     normalize_custom_direct_ruleset(template, custom_direct_data, cd_mode, container_dir)
     normalize_api_service_listen(template, profile_name)
 
@@ -400,10 +444,35 @@ def build_router_ssh_cmd():
     return ssh_cmd
 
 
-def deploy_to_router(content, custom_direct_content):
-    ssh_target = os.getenv("ROUTER_SSH_TARGET", "").strip()
-    if not ssh_target:
-        raise RuntimeError("未在 .env 或环境变量中配置 ROUTER_SSH_TARGET（如 root@192.168.1.2）。")
+def order_router_targets_backup_first(targets, ssh_cmd):
+    """探测 VIP 归属，返回 [Backup..., Master...] 串行发布顺序，避免单次坏配置双杀。"""
+    if len(targets) <= 1:
+        return targets
+    vip = os.getenv("ROUTER_VIP", "").strip()
+    if not vip:
+        print("[!] 提示: 多节点部署未设置 ROUTER_VIP，无法探测主备角色，按配置顺序串行部署。")
+        return targets
+    backups, masters = [], []
+    probe = f"ip -4 addr show | grep -q 'inet {shlex.quote(vip)}/' && echo MASTER || echo BACKUP"
+    for target in targets:
+        res = run_cmd(ssh_cmd + [target, probe], timeout=10)
+        if res.returncode != 0:
+            raise RuntimeError(f"探测路由器角色失败 ({target}):\n{(res.stderr or res.stdout).strip()}")
+        role = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "UNKNOWN"
+        if role == "MASTER":
+            masters.append(target)
+        else:
+            backups.append(target)
+        print(f"[+] 节点角色探测: {target} -> {role} (VIP={vip})")
+    ordered = backups + masters
+    print(f"[+] 串行滚动发布顺序（先备后主）: {', '.join(ordered)}")
+    return ordered
+
+
+def deploy_to_routers(merged_template, custom_direct_content):
+    targets = get_router_ssh_targets()
+    if not targets:
+        raise RuntimeError("未在 .env 或环境变量中配置 ROUTER_SSH_TARGETS 或 ROUTER_SSH_TARGET。")
 
     remote_path = os.getenv("ROUTER_CONFIG_PATH", "").strip() or DEFAULT_ROUTER_CONFIG_PATH
     remote_tmp = f"{remote_path}.new"
@@ -413,6 +482,7 @@ def deploy_to_router(content, custom_direct_content):
     remote_cd_tmp = f"{remote_cd_path}.new"
 
     ssh_cmd = build_router_ssh_cmd()
+    ordered_targets = order_router_targets_backup_first(targets, ssh_cmd)
 
     sync_cd_script = (
         f"set -e; "
@@ -420,10 +490,6 @@ def deploy_to_router(content, custom_direct_content):
         f"cat > {shlex.quote(remote_cd_tmp)}; "
         f"mv {shlex.quote(remote_cd_tmp)} {shlex.quote(remote_cd_path)}"
     )
-    print(f"[+] 正在通过 SSH 同步自定义直连规则到 {ssh_target}:{remote_cd_path} ...")
-    res_cd = run_cmd(ssh_cmd + [ssh_target, sync_cd_script], timeout=30, input_text=custom_direct_content)
-    if res_cd.returncode != 0:
-        raise RuntimeError(f"同步 custom_direct.json 到 {ssh_target} 失败:\n{(res_cd.stderr or res_cd.stdout).strip()}")
 
     remote_script = (
         f"set -e; "
@@ -431,14 +497,30 @@ def deploy_to_router(content, custom_direct_content):
         f"sing-box check -c {shlex.quote(remote_tmp)}; "
         f"[ -f {shlex.quote(remote_path)} ] && cp {shlex.quote(remote_path)} {shlex.quote(remote_bak)}; "
         f"mv {shlex.quote(remote_tmp)} {shlex.quote(remote_path)}; "
-        f"/etc/init.d/sing-box restart"
+        f"date +%s > /tmp/singbox-reloading; "
+        f"/etc/init.d/sing-box restart; "
+        f"sleep 3; "
+        f"[ -x /usr/local/sbin/direct-bypass.sh ] && /usr/local/sbin/direct-bypass.sh || true; "
+        f"rm -f /tmp/singbox-reloading; "
+        f"pgrep -f '^/usr/bin/sing-box' >/dev/null 2>&1; "
+        f"ip link show tun0 2>/dev/null | grep -q 'UP'"
     )
 
-    print(f"[+] 正在通过 SSH 部署配置到 {ssh_target}:{remote_path} 并校验重启...")
-    res = run_cmd(ssh_cmd + [ssh_target, remote_script], timeout=45, input_text=content)
-    if res.returncode != 0:
-        raise RuntimeError(f"部署到路由器 {ssh_target} 失败:\n{(res.stderr or res.stdout).strip()}")
-    print(f"[+] 路由器 {ssh_target} 配置与 custom_direct.json 已校验、替换并重启生效。")
+    for idx, ssh_target in enumerate(ordered_targets, start=1):
+        node_cfg = copy.deepcopy(merged_template)
+        normalize_api_service_listen(node_cfg, "router", ssh_target=ssh_target, verbose=True)
+        node_content = json.dumps(node_cfg, ensure_ascii=False, indent=2) + "\n"
+
+        print(f"\n[+] [{idx}/{len(ordered_targets)}] 同步自定义直连规则到 {ssh_target}:{remote_cd_path} ...")
+        res_cd = run_cmd(ssh_cmd + [ssh_target, sync_cd_script], timeout=30, input_text=custom_direct_content)
+        if res_cd.returncode != 0:
+            raise RuntimeError(f"同步 custom_direct.json 到 {ssh_target} 失败（已中止后续节点）:\n{(res_cd.stderr or res_cd.stdout).strip()}")
+
+        print(f"[+] [{idx}/{len(ordered_targets)}] 部署配置到 {ssh_target}:{remote_path} 并校验重启/存活...")
+        res = run_cmd(ssh_cmd + [ssh_target, remote_script], timeout=60, input_text=node_content)
+        if res.returncode != 0:
+            raise RuntimeError(f"部署到路由器 {ssh_target} 失败（已中止后续节点）:\n{(res.stderr or res.stdout).strip()}")
+        print(f"[+] [{idx}/{len(ordered_targets)}] 路由器 {ssh_target} 已校验、替换、重启并通过存活检查。")
 
 
 def process_profile(name, spec, sub_data, custom_direct_content, custom_direct_data, args):
@@ -484,7 +566,7 @@ def process_profile(name, spec, sub_data, custom_direct_content, custom_direct_d
         if unchanged:
             print(f"[+] 生成的配置与 {target_path} 完全一致，跳过本地写入与容器重载。")
             if name == "router" and args.deploy:
-                deploy_to_router(new_content, custom_direct_content)
+                deploy_to_routers(merged, custom_direct_content)
             return
 
         with open(staging_path, "w", encoding="utf-8") as f:
@@ -510,7 +592,7 @@ def process_profile(name, spec, sub_data, custom_direct_content, custom_direct_d
         reload_container(reload_mode, container_name)
 
         if name == "router" and args.deploy:
-            deploy_to_router(new_content, custom_direct_content)
+            deploy_to_routers(merged, custom_direct_content)
     finally:
         for tmp in (staging_path, target_tmp_path):
             if os.path.exists(tmp):

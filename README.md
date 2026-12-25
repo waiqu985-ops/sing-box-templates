@@ -1,6 +1,6 @@
 # sing-box-templates
 
-通用 [sing-box](https://sing-box.sagernet.org/) 单一基础配置模板与跨平台配置生成工具仓库，适配 **sing-box 1.15+**。
+通用 [sing-box](https://sing-box.sagernet.org/) 单一基础配置模板与跨平台配置生成工具仓库，兼容 **sing-box 1.14+**（推荐 **1.15+** 以启用原生 `tun` stack）。
 
 只维护一份通用模板 `config_template/config_template.json`，由 `update_singbox.py` 结合订阅节点与本地自定义直连规则，按目标平台生成不同形态的最终配置（避免在模板中硬编码平台路径、入站差异或个人配置）。
 
@@ -17,7 +17,7 @@
 
 | Profile | 适用场景 | 入站配置 | `custom_direct` 形态 | API 监听 (`:9999`) | 默认输出 |
 | --- | --- | --- | --- | --- | --- |
-| `router` | OpenWrt / 旁路由 / 全局 TUN | 保留 `tun-in` + `mixed-in` | `local`（运行目录绝对路径，支持热重载） | `ROUTER_API_LISTEN` 或解析 `ROUTER_SSH_TARGET`（否则 `127.0.0.1`） | `/tmp/config_router.json` |
+| `router` | OpenWrt / 旁路由 / 双机 HA 全局 TUN | 保留 `tun-in` + `mixed-in`（可按环境变量注入 `route_exclude_address` 与防套娃 `source_ip_cidr` 直连规则） | `local`（运行目录绝对路径，支持热重载） | `ROUTER_API_LISTEN` 或按目标节点 `ROUTER_SSH_TARGETS` / `ROUTER_SSH_TARGET` 自动推导（否则 `127.0.0.1`） | `/tmp/config_router.json` |
 | `mixed` | Docker / 服务器本地代理端口 | 移除 `tun-in`，仅留 `mixed-in` | `local`（容器内绝对路径，支持热重载） | `MIXED_API_LISTEN`（默认 `0.0.0.0`） | `./config.json` |
 | `client` | Windows / macOS / iOS / Android 单文件导入 | 默认保留 `tun-in` + `mixed-in`（可用 `--mixed` 移除 `tun-in`） | **`inline`**（直接内联 `rules`，零外部文件依赖，兼容 GUI 沙盒） | `CLIENT_API_LISTEN`（默认 `127.0.0.1`） | `./config_client.json` |
 
@@ -41,7 +41,7 @@ python3 update_singbox.py mixed
 # 仅生成 OpenWrt 路由器配置
 python3 update_singbox.py router
 
-# 生成并经 SSH Agent（或 ROUTER_SSH_KEY）同步规则集与配置到路由器、校验并重启
+# 生成并经 SSH Agent（或 ROUTER_SSH_KEY）同步规则集与配置到路由器（支持双机 HA 先备后主串行部署）
 python3 update_singbox.py router --deploy
 
 # 同时生成 mixed 与 router 并部署到路由器
@@ -63,12 +63,29 @@ python3 update_singbox.py client --mixed -o ~/Downloads/sing-box-mixed.json
 | `-r, --reload` | 覆盖容器重载方式：`none` / `sighup` / `restart` |
 | `--tun` / `--mixed` | 强制保留或移除 `tun-in`（覆盖 profile 默认行为） |
 | `--custom-direct-mode` | 覆盖 `custom_direct` 形态：`local` / `relative` / `inline` |
-| `--deploy` | `router` 生成后通过 SSH 部署到 `ROUTER_SSH_TARGET`（先远端 `sing-box check` 再备份替换重启） |
+| `--deploy` | `router` 生成后通过 SSH 串行部署到 `ROUTER_SSH_TARGETS` / `ROUTER_SSH_TARGET`（双机配合 `ROUTER_VIP` 自动先备后主，先远端 `sing-box check` 再备份替换重启并校验存活） |
 | `--force` | 内容无变化时仍强制写入并重载/部署 |
 | `--dry-run` | 仅拉取合并与校验，不写入也不重载/部署 |
 | `--skip-check` | 跳过 `sing-box check` 校验（无本机 `sing-box` 且未运行 Docker 容器时也会自动跳过并提示） |
 
-### 4. 脚本内置优化
+### 4. 双机 HA 路由器滚动部署与动态规则注入
+
+当使用 `router` Profile 时，可通过 `.env` 或环境变量按需注入以下能力（不污染通用模板）：
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `ROUTER_SSH_TARGETS` | 逗号分隔的多台路由器 SSH 目标（优先于 `ROUTER_SSH_TARGET`），逐台串行部署 |
+| `ROUTER_VIP` | 高可用虚拟 IP；多目标部署时脚本自动探测 VIP 归属，按 **Backup → Master** 顺序滚动发布（未设置时按配置顺序部署并给出提示） |
+| `ROUTER_ROUTE_EXCLUDE_ADDRESS` | 逗号分隔 CIDR，自动写入 `tun-in.route_exclude_address`（避免 TUN 劫持内网/对端网段） |
+| `ROUTER_BYPASS_SOURCE_CIDRS` | 逗号分隔 CIDR，自动在 `ip_is_private -> Direct` 后插入 `{"source_ip_cidr": [...], "outbound": "Direct"}`（防止双机之间互相套娃） |
+
+部署流程保证单节点故障不波及全网：
+1. 每台路由器独立深拷贝并推导各自的 `:9999` 管理面板 API 监听地址（未显式设置 `ROUTER_API_LISTEN` 时）。
+2. 先同步 `custom_direct.json`，再上传临时配置执行 `sing-box check`，通过后备份 `.bak` 并原子替换。
+3. 重启前写入 `/tmp/singbox-reloading` 标记，重启后若存在可执行 `/usr/local/sbin/direct-bypass.sh` 则自动调用并清理标记。
+4. 强校验 `sing-box` 进程与 `tun0` 接口 `UP` 状态；任一节点失败立即中止后续节点部署。
+
+### 5. 脚本内置优化
 
 - **空地区 `urltest` 自动降级**：当订阅不含某地区节点（如 `JP_Auto`/`KR_Auto`/`TW_Auto` 未匹配到节点）时，脚本自动将其转为仅引用 `["Proxy_Auto"]` 的 `selector`，避免 sing-box 展开回退组对全部节点重复发起并发测速；未来订阅新增对应地区节点后会自动恢复为 `urltest`。
 - **自动校验与原子替换**：写入前生成临时文件执行 `sing-box check`（优先使用本机 `sing-box` 或运行中的 Docker 容器），通过后备份 `.bak` 并原子 `os.replace`。
